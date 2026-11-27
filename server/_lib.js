@@ -1,75 +1,162 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
+import { chmodSync, mkdirSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import pg from "pg";
+import Database from "better-sqlite3-multiple-ciphers";
 import { products as initialProducts } from "../src/data/products.js";
 
-const { Pool } = pg;
 const scrypt = promisify(scryptCallback);
-
-const localAdmin = {
-  email: "admin@localhost.test",
-  password: "SimvolLocal-Admin!2026",
-};
-export const localAdminEmail = localAdmin.email;
+const root = fileURLToPath(new URL("../", import.meta.url));
+export const localAdminEmail = (process.env.LOCAL_ADMIN_EMAIL || "").trim().toLowerCase();
 
 function isLocalDevelopment() {
   return process.env.NODE_ENV === "development" && process.env.LOCAL_DEV_ADMIN === "true";
 }
 
-function databaseUrl() {
-  return process.env.DATABASE_URL || process.env.LAYERO_DATABASE_URL;
+function sqliteEncryptionKey() {
+  const value = process.env.SQLITE_ENCRYPTION_KEY || "";
+  if (!/^[0-9a-f]{64}$/i.test(value)) {
+    throw new Error("SQLITE_ENCRYPTION_KEY must be 32 random bytes encoded as 64 hexadecimal characters");
+  }
+  return value;
 }
 
-function poolOptions() {
-  const connectionString = databaseUrl();
-  if (!connectionString) return { max: 5 };
-  const url = new URL(connectionString);
-  const sslMode = url.searchParams.get("sslmode");
-  const useSsl = process.env.NODE_ENV === "production" || (sslMode && sslMode !== "disable");
-  for (const parameter of ["sslmode", "sslcert", "sslkey", "sslrootcert"]) {
-    url.searchParams.delete(parameter);
-  }
-  return {
-    connectionString: url.toString(),
-    ssl: useSsl ? { rejectUnauthorized: true } : undefined,
-    max: 5,
-  };
+function sqlitePath() {
+  const configuredPath = process.env.SQLITE_PATH || "data/sport-symbol.sqlite";
+  if (configuredPath === ":memory:") return configuredPath;
+  return resolve(root, configuredPath);
 }
-const pool = new Pool(poolOptions());
+
+let connection;
 let schemaPromise;
+let lockQueue = Promise.resolve();
+let activeTransaction;
+let releaseTransactionLock;
+
+function normalizedSql(sql) {
+  return sql.replace(/\$\d+/g, "?");
+}
+
+function runSql(sql, values) {
+  const statement = connection.prepare(normalizedSql(sql));
+  const indexes = [...sql.matchAll(/\$(\d+)/g)].map((match) => Number(match[1]) - 1);
+  const parameters = indexes.length ? indexes.map((index) => values[index]) : values;
+  if (statement.reader) {
+    const rows = statement.all(...parameters);
+    return { rows, rowCount: rows.length };
+  }
+  const result = statement.run(...parameters);
+  return { rows: [], rowCount: result.changes };
+}
+
+async function acquireLock() {
+  const previous = lockQueue;
+  let release;
+  lockQueue = new Promise((resolveLock) => { release = resolveLock; });
+  await previous;
+  return release;
+}
+
+async function query(sql, values = [], owner) {
+  const command = sql.trim().split(/\s+/, 1)[0].toUpperCase();
+  if (owner && command === "BEGIN") {
+    const release = await acquireLock();
+    activeTransaction = owner;
+    releaseTransactionLock = release;
+    try {
+      connection.exec("BEGIN IMMEDIATE");
+      return { rows: [], rowCount: 0 };
+    } catch (error) {
+      activeTransaction = undefined;
+      releaseTransactionLock = undefined;
+      release();
+      throw error;
+    }
+  }
+
+  if (owner && activeTransaction === owner) {
+    try {
+      if (command === "COMMIT" || command === "ROLLBACK") {
+        connection.exec(command);
+        return { rows: [], rowCount: 0 };
+      }
+      return runSql(sql, values);
+    } finally {
+      if (command === "COMMIT" || command === "ROLLBACK") {
+        activeTransaction = undefined;
+        const release = releaseTransactionLock;
+        releaseTransactionLock = undefined;
+        release();
+      }
+    }
+  }
+
+  if (owner) throw new Error("SQLite transaction is not active");
+  const release = await acquireLock();
+  try {
+    return runSql(sql, values);
+  } finally {
+    release();
+  }
+}
+
+function openDatabase() {
+  const path = sqlitePath();
+  if (process.env.NODE_ENV === "production" && path === ":memory:") {
+    throw new Error("An on-disk SQLITE_PATH is required in production");
+  }
+  process.umask(0o077);
+  if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const database = new Database(path);
+  try {
+    database.pragma("cipher='sqlcipher'");
+    database.pragma(`key = "x'${sqliteEncryptionKey()}'"`);
+    database.pragma("foreign_keys = ON");
+    database.pragma("busy_timeout = 5000");
+    database.pragma("journal_mode = WAL");
+    database.pragma("synchronous = NORMAL");
+    database.prepare("SELECT count(*) FROM sqlite_master").get();
+    if (path !== ":memory:") {
+      for (const file of [path, `${path}-wal`, `${path}-shm`]) {
+        try {
+          chmodSync(file, 0o600);
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+      }
+    }
+    return database;
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+}
 
 export async function db() {
-  const connectionString = databaseUrl();
-  if (!connectionString) throw new Error("DATABASE_URL or LAYERO_DATABASE_URL is not configured");
+  sqliteEncryptionKey();
   if (process.env.LOCAL_DEV_ADMIN === "true" && !isLocalDevelopment()) {
     throw new Error("LOCAL_DEV_ADMIN is only available in development");
   }
-  if (process.env.TUNNEL_MODE === "true" && process.env.LOCAL_DEV_ADMIN === "true") {
-    throw new Error("The local dev administrator must be disabled when the backend tunnel is enabled");
-  }
-  if (isLocalDevelopment() && process.env.TUNNEL_MODE !== "true") {
-    let databaseHost;
-    try {
-      databaseHost = new URL(connectionString).hostname;
-    } catch {
-      throw new Error("DATABASE_URL is invalid");
-    }
-    if (!["localhost", "127.0.0.1", "::1"].includes(databaseHost)) {
-      throw new Error("LOCAL_DEV_ADMIN requires a loopback PostgreSQL database");
+  if (isLocalDevelopment()) {
+    const password = process.env.LOCAL_ADMIN_PASSWORD || "";
+    if (!localAdminEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(localAdminEmail) ||
+      password.length < 10 || password.length > 128) {
+      throw new Error("Local admin mode requires LOCAL_ADMIN_EMAIL and a 10-128 character LOCAL_ADMIN_PASSWORD");
     }
   }
+  if (!connection) connection = openDatabase();
   if (!schemaPromise) {
     schemaPromise = (async () => {
-      await pool.query(`
+      connection.exec(`
         CREATE TABLE IF NOT EXISTS users (
-          id UUID PRIMARY KEY,
+          id TEXT PRIMARY KEY,
           email TEXT NOT NULL UNIQUE,
           password_hash TEXT NOT NULL,
           role TEXT NOT NULL DEFAULT 'customer' CHECK (role IN ('admin', 'customer')),
-          email_verified BOOLEAN NOT NULL DEFAULT TRUE,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          email_verified INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
-        ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE;
         CREATE TABLE IF NOT EXISTS products (
           id TEXT PRIMARY KEY,
           name TEXT NOT NULL,
@@ -82,50 +169,48 @@ export async function db() {
           visual TEXT NOT NULL DEFAULT 'cup',
           background TEXT NOT NULL DEFAULT 'linear-gradient(145deg,#ede7db,#d6c6ab)',
           image_url TEXT,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
-        ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url TEXT;
         CREATE TABLE IF NOT EXISTS cart_items (
-          user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           product_id TEXT NOT NULL REFERENCES products(id),
           quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 99),
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           PRIMARY KEY (user_id, product_id)
         );
         CREATE TABLE IF NOT EXISTS orders (
-          id UUID PRIMARY KEY,
-          user_id UUID NOT NULL REFERENCES users(id),
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id),
           email TEXT NOT NULL,
           customer_name TEXT NOT NULL,
           phone TEXT NOT NULL,
-          items JSONB NOT NULL,
+          items TEXT NOT NULL,
           total INTEGER NOT NULL CHECK (total > 0),
           status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'canceled', 'failed')),
           provider_payment_id TEXT UNIQUE,
           idempotency_key TEXT,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
-        ALTER TABLE orders ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
         CREATE TABLE IF NOT EXISTS payment_settings (
           id INTEGER PRIMARY KEY CHECK (id = 1),
           shop_id TEXT NOT NULL,
           encrypted_secret TEXT NOT NULL,
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS auth_rate_limits (
           bucket TEXT PRIMARY KEY,
           attempts INTEGER NOT NULL,
-          reset_at TIMESTAMPTZ NOT NULL
+          reset_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS auth_codes (
-          id UUID PRIMARY KEY,
+          id TEXT PRIMARY KEY,
           email TEXT NOT NULL,
           purpose TEXT NOT NULL CHECK (purpose IN ('verify-email', 'reset-password')),
           code_hash TEXT NOT NULL,
           attempts INTEGER NOT NULL DEFAULT 0,
-          expires_at TIMESTAMPTZ NOT NULL,
-          used_at TIMESTAMPTZ,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          expires_at TEXT NOT NULL,
+          used_at TEXT,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE INDEX IF NOT EXISTS auth_codes_email_purpose_idx
           ON auth_codes(email, purpose, created_at DESC);
@@ -135,7 +220,7 @@ export async function db() {
           ON orders(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
       `);
       for (const product of initialProducts) {
-        await pool.query(
+        await query(
           `INSERT INTO products (id, name, description, category, category_name, price, unit, badge, visual, background)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (id) DO NOTHING`,
           [product.id, product.name, product.description, product.category, product.categoryName,
@@ -143,23 +228,45 @@ export async function db() {
         );
       }
       if (isLocalDevelopment()) {
-        await pool.query(
+        await query(
           `INSERT INTO users (id, email, password_hash, role, email_verified)
            VALUES ($1, $2, $3, 'admin', TRUE)
            ON CONFLICT (email) DO UPDATE SET
              password_hash = EXCLUDED.password_hash,
              role = 'admin',
              email_verified = TRUE`,
-          [randomUUID(), localAdmin.email, await passwordHash(localAdmin.password)],
+          [randomUUID(), localAdminEmail, await passwordHash(process.env.LOCAL_ADMIN_PASSWORD)],
         );
       }
     })().catch((error) => {
+      connection?.close();
+      connection = undefined;
       schemaPromise = undefined;
       throw error;
     });
   }
   await schemaPromise;
-  return pool;
+  return {
+    query,
+    async connect() {
+      const owner = {};
+      return {
+        query: (sql, values = []) => query(sql, values, owner),
+        release() {
+          if (activeTransaction === owner) {
+            try {
+              connection.exec("ROLLBACK");
+            } finally {
+              activeTransaction = undefined;
+              const release = releaseTransactionLock;
+              releaseTransactionLock = undefined;
+              release();
+            }
+          }
+        },
+      };
+    },
+  };
 }
 
 export function send(res, status, data) {
@@ -247,17 +354,11 @@ export function setSession(res, user) {
     email: user.email,
     exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7,
   });
-  const sameSite = process.env.NODE_ENV === "production" || process.env.TUNNEL_MODE === "true"
-    ? "None"
-    : "Lax";
-  res.setHeader("Set-Cookie", `session=${token}; HttpOnly; Secure; SameSite=${sameSite}; Path=/; Max-Age=604800`);
+  res.setHeader("Set-Cookie", `session=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=604800`);
 }
 
 export function clearSession(res) {
-  const sameSite = process.env.NODE_ENV === "production" || process.env.TUNNEL_MODE === "true"
-    ? "None"
-    : "Lax";
-  res.setHeader("Set-Cookie", `session=; HttpOnly; Secure; SameSite=${sameSite}; Path=/; Max-Age=0`);
+  res.setHeader("Set-Cookie", "session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0");
 }
 
 export function getUser(req) {
@@ -274,7 +375,6 @@ export function getUser(req) {
     if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
     const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     if (!claims.sub || !claims.exp || claims.exp <= Date.now() / 1000) return null;
-    if (process.env.TUNNEL_MODE === "true" && claims.email === localAdminEmail) return null;
     return { id: claims.sub, email: claims.email, role: claims.role };
   } catch {
     return null;
@@ -320,7 +420,7 @@ export function verifyAuthCodeHash(email, purpose, code, encoded) {
 
 export async function sendAuthCodeEmail(email, code, purpose) {
   if (process.env.NODE_ENV === "development" &&
-    (isLocalDevelopment() || process.env.TUNNEL_MODE === "true")) {
+    isLocalDevelopment()) {
     console.info(`[local email] ${purpose} code for ${email}: ${code}`);
     return true;
   }
@@ -399,10 +499,10 @@ export async function enforceRateLimit(database, key) {
   const bucket = createHmac("sha256", jwtSecret()).update(key).digest("hex");
   const result = await database.query(
     `INSERT INTO auth_rate_limits (bucket, attempts, reset_at)
-     VALUES ($1, 1, NOW() + INTERVAL '15 minutes')
+     VALUES ($1, 1, datetime('now', '+15 minutes'))
      ON CONFLICT (bucket) DO UPDATE SET
-       attempts = CASE WHEN auth_rate_limits.reset_at <= NOW() THEN 1 ELSE auth_rate_limits.attempts + 1 END,
-       reset_at = CASE WHEN auth_rate_limits.reset_at <= NOW() THEN NOW() + INTERVAL '15 minutes' ELSE auth_rate_limits.reset_at END
+      attempts = CASE WHEN auth_rate_limits.reset_at <= CURRENT_TIMESTAMP THEN 1 ELSE auth_rate_limits.attempts + 1 END,
+      reset_at = CASE WHEN auth_rate_limits.reset_at <= CURRENT_TIMESTAMP THEN datetime('now', '+15 minutes') ELSE auth_rate_limits.reset_at END
      RETURNING attempts`,
     [bucket],
   );
@@ -486,7 +586,7 @@ export async function refreshPayment(database, paymentId) {
   try {
     await client.query("BEGIN");
     if (status === "canceled") {
-      await client.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [order.rows[0].user_id]);
+      await client.query("SELECT id FROM users WHERE id = $1", [order.rows[0].user_id]);
     }
     const updated = await client.query(
       "UPDATE orders SET status = $1 WHERE id = $2 AND status = 'pending' RETURNING user_id, items",
@@ -499,7 +599,7 @@ export async function refreshPayment(database, paymentId) {
           `INSERT INTO cart_items (user_id, product_id, quantity)
            VALUES ($1,$2,$3)
            ON CONFLICT (user_id, product_id) DO UPDATE SET
-             quantity = LEAST(99, cart_items.quantity + EXCLUDED.quantity), updated_at = NOW()`,
+             quantity = min(99, cart_items.quantity + EXCLUDED.quantity), updated_at = CURRENT_TIMESTAMP`,
           [updated.rows[0].user_id, item.productId, item.quantity],
         );
       }

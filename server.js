@@ -3,6 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { extname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import apiHandler from "./api/[...path].js";
+import { db } from "./server/_lib.js";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
 const staticRoot = resolve(root, "dist");
@@ -106,7 +107,8 @@ if (process.env.LOCAL_DEV_ADMIN === "true" && !isLocalDevelopment) {
   throw new Error("LOCAL_DEV_ADMIN is only available in development");
 }
 
-const host = isLocalDevelopment ? "127.0.0.1" : "0.0.0.0";
+const host = "127.0.0.1";
+await db();
 server.listen(port, host, () => {
   console.info(`Символ Спорта: http://${host}:${port}`);
   if (isLocalDevelopment) console.info("Локальный dev-администратор включён; production-доступ отключён.");

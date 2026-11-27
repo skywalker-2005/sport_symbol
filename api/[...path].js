@@ -10,7 +10,6 @@ import {
   fail,
   getPaymentCredentials,
   getUser,
-  localAdminEmail,
   passwordHash,
   refreshPayment,
   requireUser,
@@ -36,20 +35,20 @@ function authCodeValue(value) {
 
 async function issueAuthCode(database, email, purpose) {
   await database.query(
-    "UPDATE auth_codes SET used_at = NOW() WHERE email = $1 AND purpose = $2 AND used_at IS NULL",
+    "UPDATE auth_codes SET used_at = CURRENT_TIMESTAMP WHERE email = $1 AND purpose = $2 AND used_at IS NULL",
     [email, purpose],
   );
   const code = String(randomInt(0, 10_000)).padStart(4, "0");
   const id = randomUUID();
   await database.query(
     `INSERT INTO auth_codes (id, email, purpose, code_hash, expires_at)
-     VALUES ($1,$2,$3,$4,NOW() + INTERVAL '10 minutes')`,
+     VALUES ($1,$2,$3,$4,datetime('now', '+10 minutes'))`,
     [id, email, purpose, authCodeHash(email, purpose, code)],
   );
   try {
     return await sendAuthCodeEmail(email, code, purpose);
   } catch (error) {
-    await database.query("UPDATE auth_codes SET used_at = NOW() WHERE id = $1", [id]);
+    await database.query("UPDATE auth_codes SET used_at = CURRENT_TIMESTAMP WHERE id = $1", [id]);
     throw error;
   }
 }
@@ -60,7 +59,7 @@ async function consumeAuthCode(database, email, purpose, code) {
      WHERE id = (
        SELECT id FROM auth_codes
        WHERE email = $1 AND purpose = $2 AND used_at IS NULL
-         AND expires_at > NOW() AND attempts < 5
+         AND expires_at > CURRENT_TIMESTAMP AND attempts < 5
        ORDER BY created_at DESC LIMIT 1
      )
        AND attempts < 5
@@ -118,7 +117,8 @@ async function handle(req, res) {
 
   if (path === "health" && method === "GET") {
     const checks = {
-      database: Boolean(process.env.DATABASE_URL || process.env.LAYERO_DATABASE_URL),
+    database: process.env.SQLITE_PATH !== ":memory:",
+    sqliteEncryption: /^[0-9a-f]{64}$/i.test(process.env.SQLITE_ENCRYPTION_KEY || ""),
       authentication: Boolean(process.env.JWT_SECRET && Buffer.byteLength(process.env.JWT_SECRET) >= 32),
       email: Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM),
       localAuthCodes: process.env.NODE_ENV === "development" && process.env.LOCAL_DEV_ADMIN === "true",
@@ -192,9 +192,6 @@ async function handle(req, res) {
     const data = await body(req);
     const email = emailValue(data.email);
     const password = typeof data.password === "string" ? data.password : "";
-    if (process.env.TUNNEL_MODE === "true" && email === localAdminEmail) {
-      return fail(res, 401, "Неверная почта или пароль");
-    }
     await enforceRateLimit(database, `login:${email}`);
     const result = await database.query(
       "SELECT id, email, password_hash, role, email_verified FROM users WHERE email = $1",
@@ -232,7 +229,7 @@ async function handle(req, res) {
     try {
       await client.query("BEGIN");
       const consumed = await client.query(
-        "UPDATE auth_codes SET used_at = NOW() WHERE id = $1 AND used_at IS NULL RETURNING id",
+        "UPDATE auth_codes SET used_at = CURRENT_TIMESTAMP WHERE id = $1 AND used_at IS NULL RETURNING id",
         [codeId],
       );
       if (!consumed.rowCount) {
@@ -248,7 +245,7 @@ async function handle(req, res) {
         return fail(res, 400, "Аккаунт не найден");
       }
       await client.query(
-        "UPDATE auth_codes SET used_at = NOW() WHERE email = $1 AND purpose = 'verify-email' AND used_at IS NULL",
+        "UPDATE auth_codes SET used_at = CURRENT_TIMESTAMP WHERE email = $1 AND purpose = 'verify-email' AND used_at IS NULL",
         [email],
       );
       await client.query("COMMIT");
@@ -293,7 +290,7 @@ async function handle(req, res) {
     try {
       await client.query("BEGIN");
       const consumed = await client.query(
-        "UPDATE auth_codes SET used_at = NOW() WHERE id = $1 AND used_at IS NULL RETURNING id",
+        "UPDATE auth_codes SET used_at = CURRENT_TIMESTAMP WHERE id = $1 AND used_at IS NULL RETURNING id",
         [codeId],
       );
       if (!consumed.rowCount) {
@@ -309,7 +306,7 @@ async function handle(req, res) {
         return fail(res, 400, "Аккаунт не найден");
       }
       await client.query(
-        "UPDATE auth_codes SET used_at = NOW() WHERE email = $1 AND purpose = 'reset-password' AND used_at IS NULL",
+        "UPDATE auth_codes SET used_at = CURRENT_TIMESTAMP WHERE email = $1 AND purpose = 'reset-password' AND used_at IS NULL",
         [email],
       );
       await client.query("COMMIT");
@@ -356,12 +353,18 @@ async function handle(req, res) {
         item.quantity < 1 || item.quantity > 99) return fail(res, 400, "Некорректный товар в корзине");
       lines.set(item.productId, item.quantity);
     }
-    const foundProducts = await database.query("SELECT id FROM products WHERE id = ANY($1::text[])", [[...lines.keys()]]);
+    const productIds = [...lines.keys()];
+    const foundProducts = productIds.length
+      ? await database.query(
+        `SELECT id FROM products WHERE id IN (${productIds.map((_, index) => `$${index + 1}`).join(",")})`,
+        productIds,
+      )
+      : { rows: [], rowCount: 0 };
     if (foundProducts.rowCount !== lines.size) return fail(res, 400, "В корзине есть неизвестный товар");
     const client = await database.connect();
     try {
       await client.query("BEGIN");
-      await client.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [user.id]);
+      await client.query("SELECT id FROM users WHERE id = $1", [user.id]);
       await client.query("DELETE FROM cart_items WHERE user_id = $1", [user.id]);
       for (const [productId, quantity] of lines) {
         await client.query(
@@ -418,7 +421,7 @@ async function handle(req, res) {
     const client = await database.connect();
     try {
       await client.query("BEGIN");
-      const existing = await client.query("SELECT id FROM products WHERE id = $1 FOR UPDATE", [priceMatch[1]]);
+      const existing =       await client.query("SELECT id FROM products WHERE id = $1", [priceMatch[1]]);
       if (!existing.rowCount) {
         await client.query("ROLLBACK");
         return fail(res, 404, "Товар не найден");
@@ -516,7 +519,7 @@ async function handle(req, res) {
     await database.query(
       `INSERT INTO payment_settings (id, shop_id, encrypted_secret) VALUES (1,$1,$2)
        ON CONFLICT (id) DO UPDATE SET shop_id = EXCLUDED.shop_id,
-         encrypted_secret = EXCLUDED.encrypted_secret, updated_at = NOW()`,
+         encrypted_secret = EXCLUDED.encrypted_secret, updated_at = CURRENT_TIMESTAMP`,
       [shopId, encryptedSecret],
     );
     return send(res, 200, { configured: true, shopId });
@@ -543,7 +546,7 @@ async function handle(req, res) {
     let order;
     try {
       await client.query("BEGIN");
-      await client.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [user.id]);
+      await client.query("SELECT id FROM users WHERE id = $1", [user.id]);
       const previous = await client.query(
         `SELECT id, customer_name, phone, items, total, status, provider_payment_id, idempotency_key
          FROM orders WHERE user_id = $1 AND idempotency_key = $2`,
@@ -555,7 +558,7 @@ async function handle(req, res) {
         const pending = await client.query(
           `SELECT id, customer_name, phone, items, total, status, provider_payment_id, idempotency_key
            FROM orders WHERE user_id = $1 AND status = 'pending'
-           ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+           ORDER BY created_at DESC LIMIT 1`,
           [user.id],
         );
         if (pending.rowCount) {
@@ -565,7 +568,7 @@ async function handle(req, res) {
           const cart = await client.query(
             `SELECT c.product_id, c.quantity, p.name, p.price, p.unit
              FROM cart_items c JOIN products p ON p.id = c.product_id
-             WHERE c.user_id = $1 ORDER BY p.id FOR SHARE OF p`,
+             WHERE c.user_id = $1 ORDER BY p.id`,
             [user.id],
           );
           if (!cart.rowCount) {
@@ -660,7 +663,7 @@ async function handle(req, res) {
       const restore = await database.connect();
       try {
         await restore.query("BEGIN");
-        await restore.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [user.id]);
+        await restore.query("SELECT id FROM users WHERE id = $1", [user.id]);
         const failed = await restore.query(
           "UPDATE orders SET status = 'failed' WHERE id = $1 AND status = 'pending' RETURNING id",
           [order.id],
@@ -671,7 +674,7 @@ async function handle(req, res) {
               `INSERT INTO cart_items (user_id, product_id, quantity)
                VALUES ($1,$2,$3)
                ON CONFLICT (user_id, product_id) DO UPDATE SET
-                 quantity = LEAST(99, cart_items.quantity + EXCLUDED.quantity), updated_at = NOW()`,
+                 quantity = min(99, cart_items.quantity + EXCLUDED.quantity), updated_at = CURRENT_TIMESTAMP`,
               [user.id, item.productId, item.quantity],
             );
           }

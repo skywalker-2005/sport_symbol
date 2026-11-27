@@ -1,0 +1,31 @@
+[Unit]
+Description=Simvol Sporta web application
+After=network.target
+
+[Service]
+Type=simple
+User=sport-symbol
+Group=sport-symbol
+WorkingDirectory=/opt/sport-symbol
+Environment=NODE_ENV=production
+Environment=PORT=3000
+EnvironmentFile=/etc/sport-symbol/app.env
+ExecStart=/usr/bin/node /opt/sport-symbol/server.js
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadOnlyPaths=/opt/sport-symbol
+ReadWritePaths=/var/lib/sport-symbol
+
+[Install]
+WantedBy=multi-user.target
