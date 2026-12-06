@@ -1,5 +1,6 @@
-import { randomInt, randomUUID } from "node:crypto";
+import { createHash, randomInt, randomUUID } from "node:crypto";
 import {
+  adminEmail,
   body,
   authCodeHash,
   checkOrigin,
@@ -10,6 +11,8 @@ import {
   fail,
   getPaymentCredentials,
   getUser,
+  isLocalDevelopment,
+  localAdminEmail,
   passwordHash,
   refreshPayment,
   requireUser,
@@ -18,7 +21,6 @@ import {
   send,
   setSession,
   validConfirmationUrl,
-  verifyAdminSetupToken,
   verifyAuthCodeHash,
   verifyPassword,
 } from "../server/_lib.js";
@@ -72,7 +74,16 @@ async function consumeAuthCode(database, email, purpose, code) {
   return result.rows[0].id;
 }
 
-function productShape(row) {
+function productShape(row, useImageEndpoints = false) {
+  const storedImages = row.image_urls ? JSON.parse(row.image_urls) : [];
+  const storedImageUrls = storedImages.length ? storedImages : row.image_url ? [row.image_url] : [];
+  const imageUrls = useImageEndpoints
+    ? storedImageUrls.map((imageUrl, index) => {
+      if (typeof imageUrl !== "string" || !imageUrl.startsWith("data:image/")) return imageUrl;
+      const version = createHash("sha256").update(imageUrl).digest("hex");
+      return `/api/product-images/${encodeURIComponent(row.id)}/${index}?v=${version}`;
+    })
+    : storedImageUrls;
   return {
     id: row.id,
     name: row.name,
@@ -80,18 +91,24 @@ function productShape(row) {
     category: row.category,
     categoryName: row.category_name,
     price: row.price,
+    variants: row.variants ? JSON.parse(row.variants) : [],
     unit: row.unit,
     badge: row.badge,
     visual: row.visual,
     background: row.background,
-    imageUrl: row.image_url,
+    imageUrl: imageUrls[0] || null,
+    imageUrls,
   };
 }
 
 async function getAdmin(req, res, database) {
   const user = requireUser(req, res, "admin");
   if (!user) return null;
-  await database.query("SELECT id FROM users WHERE id = $1 AND role = 'admin'", [user.id])
+  const allowedLocalEmail = isLocalDevelopment() ? localAdminEmail : "";
+  await database.query(
+    "SELECT id FROM users WHERE id = $1 AND role = 'admin' AND (lower(email) = $2 OR lower(email) = $3)",
+    [user.id, adminEmail, allowedLocalEmail],
+  )
     .then((result) => {
       if (!result.rowCount) throw Object.assign(new Error("Недостаточно прав"), { status: 403 });
     });
@@ -103,6 +120,25 @@ function validProductImage(imageUrl) {
   if (typeof imageUrl !== "string") return false;
   const imageMatch = imageUrl.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
   return Boolean(imageMatch && Buffer.from(imageMatch[2], "base64").length <= 1_000_000);
+}
+
+function validProductImages(imageUrls) {
+  return Array.isArray(imageUrls) && imageUrls.length <= 10 &&
+    imageUrls.every((imageUrl) => typeof imageUrl === "string" && validProductImage(imageUrl));
+}
+
+function validProductVariants(variants) {
+  if (!Array.isArray(variants) || variants.length > 20) return false;
+  const names = new Set();
+  return variants.every((variant) => {
+    if (!variant || typeof variant.name !== "string" || !variant.name.trim() ||
+      variant.name.trim().length > 40 || !Number.isSafeInteger(variant.price) ||
+      variant.price < 0 || variant.price > 100_000_000) return false;
+    const name = variant.name.trim().toLocaleLowerCase("ru-RU");
+    if (names.has(name)) return false;
+    names.add(name);
+    return true;
+  });
 }
 
 async function handle(req, res) {
@@ -139,6 +175,30 @@ async function handle(req, res) {
 
   const database = await db();
 
+  const productImageMatch = path.match(/^product-images\/([a-z0-9-]+)\/(\d+)$/);
+  if (productImageMatch && method === "GET") {
+    const imageIndex = Number(productImageMatch[2]);
+    if (!Number.isSafeInteger(imageIndex) || imageIndex > 9) return fail(res, 404, "Фото не найдено");
+    const result = await database.query(
+      "SELECT image_url, image_urls FROM products WHERE id = $1",
+      [productImageMatch[1]],
+    );
+    if (!result.rowCount) return fail(res, 404, "Фото не найдено");
+    const storedImages = result.rows[0].image_urls ? JSON.parse(result.rows[0].image_urls) : [];
+    const imageUrls = storedImages.length ? storedImages : result.rows[0].image_url ? [result.rows[0].image_url] : [];
+    const imageMatch = imageUrls[imageIndex]?.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
+    if (!imageMatch) return fail(res, 404, "Фото не найдено");
+    const image = Buffer.from(imageMatch[2], "base64");
+    if (image.length > 1_000_000) return fail(res, 404, "Фото не найдено");
+    res.statusCode = 200;
+    res.setHeader("Content-Type", `image/${imageMatch[1]}`);
+    res.setHeader("Content-Length", image.length);
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.end(image);
+    return;
+  }
+
   if (path === "contact" && method === "POST") {
     const data = await body(req);
     const name = typeof data.name === "string" ? data.name.trim() : "";
@@ -157,8 +217,8 @@ async function handle(req, res) {
   }
 
   if (path === "products" && method === "GET") {
-    const result = await database.query("SELECT * FROM products ORDER BY created_at, id");
-    return send(res, 200, { products: result.rows.map(productShape) });
+    const result = await database.query("SELECT * FROM products ORDER BY sort_order, created_at, id");
+    return send(res, 200, { products: result.rows.map((product) => productShape(product, true)) });
   }
 
   if (path === "auth/register" && method === "POST") {
@@ -168,11 +228,7 @@ async function handle(req, res) {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail(res, 400, "Введите корректную почту");
     if (password.length < 10 || password.length > 128) return fail(res, 400, "Пароль должен содержать от 10 до 128 символов");
     await enforceRateLimit(database, `register:${email}`);
-    const isAdminEmail = process.env.ADMIN_EMAIL && email === emailValue(process.env.ADMIN_EMAIL);
-    if (isAdminEmail && !verifyAdminSetupToken(data.adminSetupToken)) {
-      return fail(res, 403, "Для первичной регистрации администратора нужен код настройки");
-    }
-    const role = isAdminEmail ? "admin" : "customer";
+    const role = email === adminEmail ? "admin" : "customer";
     const result = await database.query(
       `INSERT INTO users (id, email, password_hash, role, email_verified) VALUES ($1,$2,$3,$4,FALSE)
        ON CONFLICT (email) DO NOTHING RETURNING id, email, role`,
@@ -332,14 +388,71 @@ async function handle(req, res) {
     return send(res, 200, { ok: true });
   }
 
+  if (path === "favorites" && method === "GET") {
+    const user = requireUser(req, res);
+    if (!user) return;
+    const result = await database.query(
+      "SELECT product_id FROM user_favorites WHERE user_id = $1 ORDER BY created_at DESC, product_id",
+      [user.id],
+    );
+    return send(res, 200, { productIds: result.rows.map((row) => row.product_id) });
+  }
+
+  if (path === "favorites" && method === "PUT") {
+    const user = requireUser(req, res);
+    if (!user) return;
+    const data = await body(req);
+    if (!Array.isArray(data.productIds) || data.productIds.length > 500 ||
+      !data.productIds.every((id) => typeof id === "string" && id.length > 0 && id.length <= 100)) {
+      return fail(res, 400, "Некорректный список избранного");
+    }
+    const productIds = [...new Set(data.productIds)];
+    const foundProducts = productIds.length
+      ? await database.query(
+        `SELECT id FROM products WHERE id IN (${productIds.map((_, index) => `$${index + 1}`).join(",")})`,
+        productIds,
+      )
+      : { rows: [], rowCount: 0 };
+    if (foundProducts.rowCount !== productIds.length) {
+      return fail(res, 400, "В избранном есть неизвестный товар");
+    }
+    const client = await database.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("DELETE FROM user_favorites WHERE user_id = $1", [user.id]);
+      for (const productId of productIds) {
+        await client.query(
+          "INSERT INTO user_favorites (user_id, product_id) VALUES ($1, $2)",
+          [user.id, productId],
+        );
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    return send(res, 200, { ok: true });
+  }
+
   if (path === "cart" && method === "GET") {
     const user = requireUser(req, res);
     if (!user) return;
     const result = await database.query(
-      "SELECT product_id, quantity FROM cart_items WHERE user_id = $1 ORDER BY product_id",
+      "SELECT c.product_id, c.variant, c.quantity, p.variants FROM cart_items c JOIN products p ON p.id = c.product_id WHERE c.user_id = $1 ORDER BY c.product_id, c.variant",
       [user.id],
     );
-    return send(res, 200, { items: Object.fromEntries(result.rows.map((row) => [row.product_id, row.quantity])) });
+    const items = {};
+    for (const row of result.rows) {
+      const variants = row.variants ? JSON.parse(row.variants) : [];
+      const variantName = variants.some((variant) => variant.name === row.variant)
+        ? row.variant
+        : variants[0]?.name || "";
+      const cartKey = variantName ? JSON.stringify([row.product_id, variantName]) : row.product_id;
+      items[cartKey] = row.quantity;
+    }
+    return send(res, 200, { items });
   }
 
   if (path === "cart" && method === "PUT") {
@@ -350,27 +463,49 @@ async function handle(req, res) {
     const lines = new Map();
     for (const item of data.items) {
       if (!item || typeof item.productId !== "string" || !Number.isInteger(item.quantity) ||
-        item.quantity < 1 || item.quantity > 99) return fail(res, 400, "Некорректный товар в корзине");
-      lines.set(item.productId, item.quantity);
+        item.quantity < 1 || item.quantity > 99 ||
+        (item.variant !== undefined && (typeof item.variant !== "string" || item.variant.length > 40))) {
+        return fail(res, 400, "Некорректный товар в корзине");
+      }
+      const key = JSON.stringify([item.productId, item.variant || ""]);
+      lines.set(key, { productId: item.productId, variant: item.variant || "", quantity: item.quantity });
     }
-    const productIds = [...lines.keys()];
+    const productIds = [...new Set([...lines.values()].map((item) => item.productId))];
     const foundProducts = productIds.length
       ? await database.query(
-        `SELECT id FROM products WHERE id IN (${productIds.map((_, index) => `$${index + 1}`).join(",")})`,
+        `SELECT id, variants FROM products WHERE id IN (${productIds.map((_, index) => `$${index + 1}`).join(",")})`,
         productIds,
       )
       : { rows: [], rowCount: 0 };
-    if (foundProducts.rowCount !== lines.size) return fail(res, 400, "В корзине есть неизвестный товар");
+    if (foundProducts.rowCount !== productIds.length) return fail(res, 400, "В корзине есть неизвестный товар");
+    const productsById = new Map(foundProducts.rows.map((product) => [
+      product.id,
+      product.variants ? JSON.parse(product.variants) : [],
+    ]));
+    for (const item of lines.values()) {
+      const variants = productsById.get(item.productId);
+      if (item.variant && !variants.some((variant) => variant.name === item.variant)) {
+        return fail(res, 400, "Выбранный вариант товара больше недоступен");
+      }
+      if (!item.variant && variants.length) item.variant = variants[0].name;
+    }
+    const normalizedLines = new Map();
+    for (const item of lines.values()) {
+      const key = JSON.stringify([item.productId, item.variant]);
+      const quantity = (normalizedLines.get(key)?.quantity || 0) + item.quantity;
+      if (quantity > 99) return fail(res, 400, "Количество одного варианта не может превышать 99");
+      normalizedLines.set(key, { ...item, quantity });
+    }
     const client = await database.connect();
     try {
       await client.query("BEGIN");
       await client.query("SELECT id FROM users WHERE id = $1", [user.id]);
       await client.query("DELETE FROM cart_items WHERE user_id = $1", [user.id]);
-      for (const [productId, quantity] of lines) {
+      for (const item of normalizedLines.values()) {
         await client.query(
-          `INSERT INTO cart_items (user_id, product_id, quantity)
-           SELECT $1, id, $3 FROM products WHERE id = $2`,
-          [user.id, productId, quantity],
+          `INSERT INTO cart_items (user_id, product_id, variant, quantity)
+           SELECT $1, id, $3, $4 FROM products WHERE id = $2`,
+          [user.id, item.productId, item.variant, item.quantity],
         );
       }
       await client.query("COMMIT");
@@ -385,22 +520,60 @@ async function handle(req, res) {
 
   if (path === "admin/products" && method === "GET") {
     if (!await getAdmin(req, res, database)) return;
-    const result = await database.query("SELECT * FROM products ORDER BY created_at, id");
+    const result = await database.query("SELECT * FROM products ORDER BY sort_order, created_at, id");
     return send(res, 200, { products: result.rows.map(productShape) });
+  }
+
+  if (path === "admin/products/order" && method === "PUT") {
+    if (!await getAdmin(req, res, database)) return;
+    const data = await body(req, 1_000_000);
+    if (!Array.isArray(data.productIds) ||
+      data.productIds.some((id) => typeof id !== "string") ||
+      new Set(data.productIds).size !== data.productIds.length) {
+      return fail(res, 400, "Некорректный порядок товаров");
+    }
+
+    const client = await database.connect();
+    try {
+      await client.query("BEGIN");
+      const currentProducts = await client.query("SELECT id FROM products");
+      const currentIds = new Set(currentProducts.rows.map((product) => product.id));
+      if (data.productIds.length !== currentIds.size ||
+        data.productIds.some((id) => !currentIds.has(id))) {
+        await client.query("ROLLBACK");
+        return fail(res, 409, "Список товаров изменился. Обновите каталог и попробуйте снова.");
+      }
+      for (const [index, productId] of data.productIds.entries()) {
+        await client.query("UPDATE products SET sort_order = $1 WHERE id = $2", [index, productId]);
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    return send(res, 200, { productIds: data.productIds });
   }
 
   if (path === "admin/products" && method === "POST") {
     if (!await getAdmin(req, res, database)) return;
-    const data = await body(req, 2_000_000);
+    const data = await body(req, 14_000_000);
     const name = typeof data.name === "string" ? data.name.trim() : "";
     const description = typeof data.description === "string" ? data.description.trim() : "";
     const category = typeof data.category === "string" ? data.category : "awards";
     const categoryName = typeof data.categoryName === "string" ? data.categoryName.trim() : "";
     const price = data.price;
     const unit = typeof data.unit === "string" ? data.unit.trim() : "за шт.";
-    const imageUrl = data.imageUrl === undefined ? null : data.imageUrl;
-    if (!validProductImage(imageUrl)) {
+    const variants = data.variants === undefined ? [] : data.variants;
+    const imageUrls = data.imageUrls === undefined
+      ? data.imageUrl == null ? [] : [data.imageUrl]
+      : data.imageUrls;
+    if (!validProductImages(imageUrls)) {
       return fail(res, 400, "Загрузите изображение JPEG, PNG или WebP размером до 1 МБ после сжатия");
+    }
+    if (!validProductVariants(variants)) {
+      return fail(res, 400, "Проверьте названия и цены вариантов товара");
     }
     if (!name || name.length > 120 || description.length > 500 ||
       !["cups", "awards", "medals", "plaques", "figures", "bases", "print"].includes(category) || !categoryName ||
@@ -408,9 +581,15 @@ async function handle(req, res) {
       !unit || unit.length > 40) return fail(res, 400, "Проверьте название, категорию и цену товара");
     const id = `custom-${randomUUID()}`;
     const result = await database.query(
-      `INSERT INTO products (id, name, description, category, category_name, price, unit, badge, visual, image_url)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'Новинка','cup',$8) RETURNING *`,
-      [id, name, description, category, categoryName, price, unit, imageUrl],
+      `INSERT INTO products (id, name, description, category, category_name, price, unit, badge, visual, image_url, image_urls, variants, sort_order)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'Новинка','cup',$8,$9,$10,
+         (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM products))
+       RETURNING *`,
+      [id, name, description, category, categoryName, price, unit, imageUrls[0] || null,
+        JSON.stringify(imageUrls), JSON.stringify(variants.map((variant) => ({
+          name: variant.name.trim(),
+          price: variant.price,
+        })))],
     );
     return send(res, 201, { product: productShape(result.rows[0]) });
   }
@@ -439,9 +618,10 @@ async function handle(req, res) {
   }
   if (priceMatch && method === "PATCH") {
     if (!await getAdmin(req, res, database)) return;
-    const data = await body(req);
+    const data = await body(req, 14_000_000);
     const updates = [];
     const values = [];
+    const allowedCategories = ["cups", "awards", "medals", "plaques", "figures", "bases", "print"];
     if (Object.hasOwn(data, "price")) {
       if (!Number.isSafeInteger(data.price) || data.price < 0 || data.price > 100000000) {
         return fail(res, 400, "Укажите корректную цену в рублях");
@@ -449,12 +629,54 @@ async function handle(req, res) {
       values.push(data.price);
       updates.push(`price = $${values.length}`);
     }
-    if (Object.hasOwn(data, "imageUrl")) {
+    for (const [field, column, maxLength] of [
+      ["name", "name", 120],
+      ["description", "description", 500],
+      ["categoryName", "category_name", 80],
+      ["unit", "unit", 40],
+      ["badge", "badge", 40],
+    ]) {
+      if (!Object.hasOwn(data, field)) continue;
+      const value = typeof data[field] === "string" ? data[field].trim() : "";
+      if (!value || value.length > maxLength) {
+        return fail(res, 400, `Проверьте значение поля «${field}»`);
+      }
+      values.push(value);
+      updates.push(`${column} = $${values.length}`);
+    }
+    if (Object.hasOwn(data, "category")) {
+      if (!allowedCategories.includes(data.category)) {
+        return fail(res, 400, "Выберите корректную категорию товара");
+      }
+      values.push(data.category);
+      updates.push(`category = $${values.length}`);
+    }
+    if (Object.hasOwn(data, "variants")) {
+      if (!validProductVariants(data.variants)) {
+        return fail(res, 400, "Проверьте названия и цены вариантов товара");
+      }
+      values.push(JSON.stringify(data.variants.map((variant) => ({
+        name: variant.name.trim(),
+        price: variant.price,
+      }))));
+      updates.push(`variants = $${values.length}`);
+    }
+    if (Object.hasOwn(data, "imageUrls")) {
+      if (!validProductImages(data.imageUrls)) {
+        return fail(res, 400, "Укажите до 10 изображений JPEG, PNG или WebP размером до 1 МБ каждое");
+      }
+      values.push(data.imageUrls[0] || null);
+      updates.push(`image_url = $${values.length}`);
+      values.push(JSON.stringify(data.imageUrls));
+      updates.push(`image_urls = $${values.length}`);
+    } else if (Object.hasOwn(data, "imageUrl")) {
       if (!validProductImage(data.imageUrl)) {
         return fail(res, 400, "Загрузите изображение JPEG, PNG или WebP размером до 1 МБ после сжатия");
       }
       values.push(data.imageUrl);
       updates.push(`image_url = $${values.length}`);
+      values.push(JSON.stringify(data.imageUrl ? [data.imageUrl] : []));
+      updates.push(`image_urls = $${values.length}`);
     }
     if (!updates.length) return fail(res, 400, "Не указаны поля для обновления");
     values.push(priceMatch[1]);
@@ -470,8 +692,8 @@ async function handle(req, res) {
     if (!await getAdmin(req, res, database)) return;
     const result = await database.query(`
       SELECT u.id AS user_id, u.email, u.created_at AS user_created_at,
-             c.product_id, c.quantity, c.updated_at AS cart_updated_at,
-             p.name, p.price
+             c.product_id, c.variant, c.quantity, c.updated_at AS cart_updated_at,
+             p.name, p.price, p.variants
       FROM users u
       LEFT JOIN cart_items c ON c.user_id = u.id
       LEFT JOIN products p ON p.id = c.product_id
@@ -483,10 +705,18 @@ async function handle(req, res) {
       if (!carts.has(row.user_id)) carts.set(row.user_id, {
         userId: row.user_id, email: row.email, createdAt: row.user_created_at, items: [],
       });
-      if (row.product_id) carts.get(row.user_id).items.push({
-        productId: row.product_id, name: row.name, price: row.price,
-        quantity: row.quantity, updatedAt: row.cart_updated_at,
-      });
+      if (row.product_id) {
+        const variants = row.variants ? JSON.parse(row.variants) : [];
+        const selectedVariant = variants.find((variant) => variant.name === row.variant) || variants[0];
+        carts.get(row.user_id).items.push({
+          productId: row.product_id,
+          name: row.name,
+          variant: selectedVariant?.name || "",
+          price: selectedVariant?.price ?? row.price,
+          quantity: row.quantity,
+          updatedAt: row.cart_updated_at,
+        });
+      }
     }
     return send(res, 200, { carts: [...carts.values()] });
   }
@@ -496,7 +726,11 @@ async function handle(req, res) {
     const result = await database.query(
       "SELECT id, email, customer_name, phone, items, total, status, created_at FROM orders ORDER BY created_at DESC LIMIT 200",
     );
-    return send(res, 200, { orders: result.rows });
+    const orders = result.rows.map((order) => ({
+      ...order,
+      items: Array.isArray(order.items) ? order.items : JSON.parse(order.items),
+    }));
+    return send(res, 200, { orders });
   }
 
   if (path === "admin/payment-settings" && method === "GET") {
@@ -566,7 +800,7 @@ async function handle(req, res) {
           await client.query("UPDATE orders SET idempotency_key = $1 WHERE id = $2", [idempotencyKey, order.id]);
         } else {
           const cart = await client.query(
-            `SELECT c.product_id, c.quantity, p.name, p.price, p.unit
+            `SELECT c.product_id, c.variant, c.quantity, p.name, p.price, p.unit, p.variants
              FROM cart_items c JOIN products p ON p.id = c.product_id
              WHERE c.user_id = $1 ORDER BY p.id`,
             [user.id],
@@ -575,10 +809,27 @@ async function handle(req, res) {
             await client.query("ROLLBACK");
             return fail(res, 400, "Корзина пуста");
           }
-          const items = cart.rows.map((item) => ({
-            productId: item.product_id, name: item.name, price: item.price,
-            unit: item.unit, quantity: item.quantity,
-          }));
+          const items = [];
+          for (const item of cart.rows) {
+            const variants = item.variants ? JSON.parse(item.variants) : [];
+            const variant = variants.find((option) => option.name === item.variant) || variants[0];
+            if (variants.length && !variant) {
+              await client.query("ROLLBACK");
+              return fail(res, 409, "Вариант товара больше недоступен. Обновите корзину.");
+            }
+            if (item.variant && variants.length && !variants.some((option) => option.name === item.variant)) {
+              await client.query("ROLLBACK");
+              return fail(res, 409, "Вариант товара больше недоступен. Обновите корзину.");
+            }
+            items.push({
+              productId: item.product_id,
+              name: item.name,
+              variant: variant?.name || "",
+              price: variant?.price ?? item.price,
+              unit: item.unit,
+              quantity: item.quantity,
+            });
+          }
           const total = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
           if (!Number.isSafeInteger(total) || total < 1 || total > 2_000_000_000) {
             await client.query("ROLLBACK");
@@ -671,11 +922,11 @@ async function handle(req, res) {
         if (failed.rowCount) {
           for (const item of orderItems) {
             await restore.query(
-              `INSERT INTO cart_items (user_id, product_id, quantity)
-               VALUES ($1,$2,$3)
-               ON CONFLICT (user_id, product_id) DO UPDATE SET
+              `INSERT INTO cart_items (user_id, product_id, variant, quantity)
+               VALUES ($1,$2,$3,$4)
+               ON CONFLICT (user_id, product_id, variant) DO UPDATE SET
                  quantity = min(99, cart_items.quantity + EXCLUDED.quantity), updated_at = CURRENT_TIMESTAMP`,
-              [user.id, item.productId, item.quantity],
+              [user.id, item.productId, item.variant || "", item.quantity],
             );
           }
         }

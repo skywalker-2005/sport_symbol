@@ -51,7 +51,7 @@ export default function CartDrawer({
         <div className="cart-drawer__items">
           {items.length ? (
             items.map(({ product, quantity }) => (
-              <article className="cart-item" key={product.id}>
+              <article className="cart-item" key={product.cartKey}>
                 <div
                   className="cart-item__visual"
                   style={{ "--visual-bg": product.background }}
@@ -62,6 +62,7 @@ export default function CartDrawer({
                 </div>
                 <div>
                   <p className="cart-item__name">{product.name}</p>
+                  {product.variantName && <p className="cart-item__variant">{product.variantName}</p>}
                   <p className="cart-item__price">
                     {formatPrice(product.price)} / {product.unit}
                   </p>
@@ -72,7 +73,7 @@ export default function CartDrawer({
                     >
                       <button
                         type="button"
-                        onClick={() => onChangeQuantity(product.id, -1)}
+                        onClick={() => onChangeQuantity(product.cartKey, -1)}
                         aria-label="Уменьшить количество"
                       >
                         −
@@ -80,7 +81,7 @@ export default function CartDrawer({
                       <span>{quantity}</span>
                       <button
                         type="button"
-                        onClick={() => onChangeQuantity(product.id, 1)}
+                        onClick={() => onChangeQuantity(product.cartKey, 1)}
                         aria-label="Увеличить количество"
                       >
                         +
@@ -89,7 +90,7 @@ export default function CartDrawer({
                     <button
                       className="cart-item__remove"
                       type="button"
-                      onClick={() => onRemove(product.id)}
+                      onClick={() => onRemove(product.cartKey)}
                     >
                       Удалить
                     </button>

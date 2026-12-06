@@ -3,6 +3,12 @@ export const API_BASE_URL = (import.meta.env.VITE_API_URL || "").replace(
   "",
 );
 
+export function apiAssetUrl(url) {
+  return typeof url === "string" && url.startsWith("/api/")
+    ? `${API_BASE_URL}${url}`
+    : url;
+}
+
 export async function apiRequest(path, options = {}) {
   const response = await fetch(`${API_BASE_URL}/api/${path}`, {
     ...options,

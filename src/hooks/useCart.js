@@ -1,5 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { apiRequest } from "../utils/api.js";
+import { mergeCartQuantities } from "../utils/cart.js";
+import {
+  getCartKey,
+  getProductPrice,
+  getProductVariantName,
+  parseCartKey,
+} from "../utils/product.js";
 
 const STORAGE_KEY = "simvol-sporta-cart";
 
@@ -14,12 +21,18 @@ function getStoredCart(key = `${STORAGE_KEY}:guest`, products = []) {
     }
 
     return Object.fromEntries(
-      Object.entries(parsedCart).filter(([id, quantity]) =>
-        (products.some((product) => product.id === id) || /^custom-[0-9a-f-]{36}$/.test(id)) &&
+      Object.entries(parsedCart).filter(([key, quantity]) => {
+        const parsedKey = parseCartKey(key);
+        const product = parsedKey && products.find((item) => item.id === parsedKey.productId);
+        const validVariant = !product || !parsedKey.variantName ||
+          product.variants?.some((variant) => variant.name === parsedKey.variantName);
+        return (parsedKey &&
+        (!products.length || product || /^custom-[0-9a-f-]{36}$/.test(parsedKey.productId)) &&
+        validVariant &&
         Number.isInteger(quantity) &&
         quantity > 0 &&
-        quantity <= 99,
-      ),
+        quantity <= 99);
+      }),
     );
   } catch {
     return {};
@@ -60,12 +73,8 @@ export function useCart(products, user) {
         const { items: remoteItems } = await apiRequest("cart");
         if (!active || userIdRef.current !== user.id || generation !== loadGeneration.current) return;
         const localItems = getStoredCart(key, products);
-        const merged = { ...remoteItems };
-        for (const [id, quantity] of Object.entries(localItems)) {
-          merged[id] = Math.min(99, (merged[id] || 0) + quantity);
-        }
         readyKey.current = key;
-        setQuantities(merged);
+        setQuantities(mergeCartQuantities(remoteItems, localItems));
         setSyncError("");
       } catch (error) {
         if (!active || generation !== loadGeneration.current) return;
@@ -79,6 +88,27 @@ export function useCart(products, user) {
     loadCart();
     return () => { active = false; };
   }, [user?.id]);
+
+  useEffect(() => {
+    if (!products.length) return;
+    setQuantities((current) => {
+      let changed = false;
+      const next = {};
+      for (const [key, quantity] of Object.entries(current)) {
+        const parsedKey = parseCartKey(key);
+        const product = parsedKey && products.find((item) => item.id === parsedKey.productId);
+        if (!product) {
+          next[key] = quantity;
+          continue;
+        }
+        const variantName = getProductVariantName(product, parsedKey.variantName);
+        const nextKey = getCartKey(product.id, variantName);
+        if (nextKey !== key) changed = true;
+        next[nextKey] = Math.min(99, (next[nextKey] || 0) + quantity);
+      }
+      return changed ? next : current;
+    });
+  }, [products]);
 
   useEffect(() => {
     const key = storageKey(user);
@@ -95,7 +125,10 @@ export function useCart(products, user) {
       const request = saveRequest.current.catch(() => {}).then(() => apiRequest("cart", {
         method: "PUT",
         body: JSON.stringify({
-          items: Object.entries(quantities).map(([productId, quantity]) => ({ productId, quantity })),
+          items: Object.entries(quantities).map(([key, quantity]) => ({
+            ...parseCartKey(key),
+            quantity,
+          })),
         }),
       }));
       saveRequest.current = request;
@@ -119,7 +152,10 @@ export function useCart(products, user) {
       const request = apiRequest("cart", {
         method: "PUT",
         body: JSON.stringify({
-          items: Object.entries(quantities).map(([productId, quantity]) => ({ productId, quantity })),
+          items: Object.entries(quantities).map(([key, quantity]) => ({
+            ...parseCartKey(key),
+            quantity,
+          })),
         }),
       });
       saveRequest.current = request;
@@ -154,11 +190,23 @@ export function useCart(products, user) {
   const items = useMemo(
     () =>
       Object.entries(quantities)
-        .map(([id, quantity]) => ({
-          product: products.find((product) => product.id === id),
-          quantity,
-        }))
-        .filter((item) => item.product),
+        .map(([key, quantity]) => {
+          const parsedKey = parseCartKey(key);
+          const product = parsedKey && products.find((item) => item.id === parsedKey.productId);
+          if (!product) return null;
+          const variantName = getProductVariantName(product, parsedKey.variantName);
+          const cartKey = getCartKey(product.id, variantName);
+          return {
+            product: {
+              ...product,
+              price: getProductPrice(product, variantName),
+              variantName,
+              cartKey,
+            },
+            quantity,
+          };
+        })
+        .filter(Boolean),
     [quantities, products],
   );
 
@@ -168,10 +216,12 @@ export function useCart(products, user) {
     0,
   );
 
-  function addItem(id) {
+  function addItem(id, variantName = "") {
+    const product = products.find((item) => item.id === id);
+    const cartKey = getCartKey(id, getProductVariantName(product, variantName));
     setQuantities((current) => ({
       ...current,
-      [id]: Math.min(99, (current[id] || 0) + 1),
+      [cartKey]: Math.min(99, (current[cartKey] || 0) + 1),
     }));
   }
 

@@ -8,9 +8,10 @@ import { products as initialProducts } from "../src/data/products.js";
 
 const scrypt = promisify(scryptCallback);
 const root = fileURLToPath(new URL("../", import.meta.url));
+export const adminEmail = "simvol-sporta@yandex.ru";
 export const localAdminEmail = (process.env.LOCAL_ADMIN_EMAIL || "").trim().toLowerCase();
 
-function isLocalDevelopment() {
+export function isLocalDevelopment() {
   return process.env.NODE_ENV === "development" && process.env.LOCAL_DEV_ADMIN === "true";
 }
 
@@ -169,13 +170,23 @@ export async function db() {
           visual TEXT NOT NULL DEFAULT 'cup',
           background TEXT NOT NULL DEFAULT 'linear-gradient(145deg,#ede7db,#d6c6ab)',
           image_url TEXT,
+          image_urls TEXT NOT NULL DEFAULT '[]',
+          variants TEXT NOT NULL DEFAULT '[]',
+          sort_order INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS cart_items (
           user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           product_id TEXT NOT NULL REFERENCES products(id),
+          variant TEXT NOT NULL DEFAULT '',
           quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 99),
           updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (user_id, product_id, variant)
+        );
+        CREATE TABLE IF NOT EXISTS user_favorites (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           PRIMARY KEY (user_id, product_id)
         );
         CREATE TABLE IF NOT EXISTS orders (
@@ -219,10 +230,65 @@ export async function db() {
         CREATE UNIQUE INDEX IF NOT EXISTS orders_user_idempotency_idx
           ON orders(user_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
       `);
+      connection.exec("BEGIN IMMEDIATE");
+      try {
+        const productColumns = connection.prepare("PRAGMA table_info(products)").all();
+        if (!productColumns.some((column) => column.name === "image_urls")) {
+          connection.exec("ALTER TABLE products ADD COLUMN image_urls TEXT NOT NULL DEFAULT '[]'");
+        }
+        if (!productColumns.some((column) => column.name === "sort_order")) {
+          connection.exec("ALTER TABLE products ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0");
+          const orderedProducts = connection.prepare("SELECT id FROM products ORDER BY created_at, id").all();
+          const updateOrder = connection.prepare("UPDATE products SET sort_order = ? WHERE id = ?");
+          orderedProducts.forEach((product, index) => updateOrder.run(index, product.id));
+        }
+        if (!productColumns.some((column) => column.name === "variants")) {
+          connection.exec("ALTER TABLE products ADD COLUMN variants TEXT NOT NULL DEFAULT '[]'");
+        }
+        connection.exec("COMMIT");
+      } catch (error) {
+        connection.exec("ROLLBACK");
+        throw error;
+      }
+      const cartColumns = connection.prepare("PRAGMA table_info(cart_items)").all();
+      if (!cartColumns.some((column) => column.name === "variant")) {
+        connection.exec("BEGIN IMMEDIATE");
+        try {
+          connection.exec(`
+            CREATE TABLE cart_items_with_variants (
+              user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              product_id TEXT NOT NULL REFERENCES products(id),
+              variant TEXT NOT NULL DEFAULT '',
+              quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 99),
+              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              PRIMARY KEY (user_id, product_id, variant)
+            );
+            INSERT INTO cart_items_with_variants (user_id, product_id, variant, quantity, updated_at)
+              SELECT user_id, product_id, '', quantity, updated_at FROM cart_items;
+            DROP TABLE cart_items;
+            ALTER TABLE cart_items_with_variants RENAME TO cart_items;
+          `);
+          connection.exec("COMMIT");
+        } catch (error) {
+          connection.exec("ROLLBACK");
+          throw error;
+        }
+      }
+      connection.exec("CREATE INDEX IF NOT EXISTS cart_items_user_idx ON cart_items(user_id)");
+      connection.exec("CREATE INDEX IF NOT EXISTS products_sort_order_idx ON products(sort_order, created_at, id)");
+      if (!isLocalDevelopment()) {
+        await query(
+          `UPDATE users
+           SET role = CASE WHEN lower(email) = $1 THEN 'admin' ELSE 'customer' END`,
+          [adminEmail],
+        );
+      }
       for (const product of initialProducts) {
         await query(
-          `INSERT INTO products (id, name, description, category, category_name, price, unit, badge, visual, background)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (id) DO NOTHING`,
+          `INSERT INTO products (id, name, description, category, category_name, price, unit, badge, visual, background, sort_order)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,
+             (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM products))
+           ON CONFLICT (id) DO NOTHING`,
           [product.id, product.name, product.description, product.category, product.categoryName,
             product.price, product.unit, product.badge, product.visual, product.background],
         );
@@ -509,13 +575,6 @@ export async function enforceRateLimit(database, key) {
   if (result.rows[0].attempts > 10) throw Object.assign(new Error("Слишком много попыток. Попробуйте через 15 минут."), { status: 429 });
 }
 
-export function verifyAdminSetupToken(token) {
-  const expectedValue = process.env.ADMIN_SETUP_TOKEN || "";
-  const expected = Buffer.from(expectedValue);
-  const actual = Buffer.from(typeof token === "string" ? token : "");
-  return expected.length >= 32 && actual.length === expected.length && timingSafeEqual(actual, expected);
-}
-
 function encryptionKey() {
   const value = process.env.PAYMENT_ENCRYPTION_KEY || "";
   const key = /^[0-9a-f]{64}$/i.test(value) ? Buffer.from(value, "hex") : Buffer.from(value, "base64");
@@ -596,11 +655,11 @@ export async function refreshPayment(database, paymentId) {
       const items = Array.isArray(updated.rows[0].items) ? updated.rows[0].items : JSON.parse(updated.rows[0].items);
       for (const item of items) {
         await client.query(
-          `INSERT INTO cart_items (user_id, product_id, quantity)
-           VALUES ($1,$2,$3)
-           ON CONFLICT (user_id, product_id) DO UPDATE SET
+          `INSERT INTO cart_items (user_id, product_id, variant, quantity)
+           VALUES ($1,$2,$3,$4)
+           ON CONFLICT (user_id, product_id, variant) DO UPDATE SET
              quantity = min(99, cart_items.quantity + EXCLUDED.quantity), updated_at = CURRENT_TIMESTAMP`,
-          [updated.rows[0].user_id, item.productId, item.quantity],
+          [updated.rows[0].user_id, item.productId, item.variant || "", item.quantity],
         );
       }
     }

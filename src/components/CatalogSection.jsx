@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { categories, products } from "../data/products.js";
+import { useEffect, useMemo, useState } from "react";
+import { categories } from "../data/products.js";
 import ProductCard from "./ProductCard.jsx";
 import UiIcon from "./UiIcon.jsx";
 
@@ -25,28 +25,40 @@ function SearchIcon() {
 
 export default function CatalogSection({
   products,
+  isLoading,
   quantities,
+  isAuthenticated,
+  favoriteProductIds,
+  favoritesLoading,
   onAdd,
+  onToggleFavorite,
+  onOpenProduct,
+  onRequestLogin,
   onNotify,
 }) {
   const [activeCategory, setActiveCategory] = useState("all");
   const [search, setSearch] = useState("");
 
+  useEffect(() => {
+    if (!isAuthenticated && activeCategory === "favorites") setActiveCategory("all");
+  }, [activeCategory, isAuthenticated]);
+
   const visibleProducts = useMemo(() => {
     const query = search.trim().toLocaleLowerCase("ru-RU");
     return products.filter((product) => {
-      const matchesCategory =
-        activeCategory === "all" || product.category === activeCategory;
+      const matchesCategory = activeCategory === "favorites"
+        ? favoriteProductIds.includes(product.id)
+        : activeCategory === "all" || product.category === activeCategory;
       const searchableText =
         `${product.name} ${product.categoryName} ${product.description}`.toLocaleLowerCase(
           "ru-RU",
         );
       return matchesCategory && searchableText.includes(query);
     });
-  }, [activeCategory, products, search]);
+  }, [activeCategory, favoriteProductIds, products, search]);
 
-  function addProduct(id) {
-    onAdd(id);
+  function addProduct(id, variantName) {
+    onAdd(id, variantName);
     onNotify("Добавили в корзину");
   }
 
@@ -83,6 +95,16 @@ export default function CatalogSection({
                 {category.id === "all" && <span>{products.length}</span>}
               </button>
             ))}
+            {isAuthenticated && (
+            <button
+              className={`category-chip category-chip--favorites${activeCategory === "favorites" ? " is-active" : ""}`}
+              type="button"
+              aria-pressed={activeCategory === "favorites"}
+              onClick={() => setActiveCategory("favorites")}
+            >
+              <UiIcon name="heart" /> Избранное <span>{favoriteProductIds.length}</span>
+            </button>
+            )}
           </div>
           <label className="catalog-search">
             <SearchIcon />
@@ -97,20 +119,30 @@ export default function CatalogSection({
         </div>
 
         <div className="products-grid" aria-live="polite">
-          {visibleProducts.length ? (
+          {isLoading ? (
+            <div className="catalog-empty" role="status">Загружаем актуальный каталог…</div>
+          ) : visibleProducts.length ? (
             visibleProducts.map((product, index) => (
               <ProductCard
                 key={product.id}
                 product={product}
-                quantity={quantities[product.id] || 0}
+                quantities={quantities}
+                isFavorite={favoriteProductIds.includes(product.id)}
+                favoritesLoading={favoritesLoading}
+                isAuthenticated={isAuthenticated}
                 onAdd={addProduct}
+                onToggleFavorite={onToggleFavorite}
+                onOpenDetails={onOpenProduct}
+                onRequestLogin={onRequestLogin}
                 index={index}
               />
             ))
           ) : (
             <div className="catalog-empty">
-              <b>Ничего не нашлось</b>
-              Попробуйте изменить запрос или выбрать другую категорию.
+              <b>{activeCategory === "favorites" && !search ? "В избранном пока пусто" : "Ничего не нашлось"}</b>
+              {activeCategory === "favorites" && !search
+                ? "Отмечайте товары сердечком, чтобы сохранить их здесь."
+                : "Попробуйте изменить запрос или выбрать другую категорию."}
             </div>
           )}
         </div>

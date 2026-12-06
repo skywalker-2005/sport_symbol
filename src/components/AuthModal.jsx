@@ -17,12 +17,14 @@ export default function AuthModal({ isOpen, onClose, onAuthenticated }) {
   const [statusTone, setStatusTone] = useState("error");
   const [codeLoggedLocally, setCodeLoggedLocally] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [passwordVisible, setPasswordVisible] = useState(false);
 
   if (!isOpen) return null;
 
   function changeMode(nextMode) {
     setMode(nextMode);
     setStatus("");
+    setPasswordVisible(false);
   }
 
   async function submit(event) {
@@ -46,7 +48,6 @@ export default function AuthModal({ isOpen, onClose, onAuthenticated }) {
           body: JSON.stringify({
             email: formEmail,
             password: form.get("password"),
-            adminSetupToken: form.get("adminSetupToken"),
           }),
         });
         changeMode("verify-email");
@@ -163,21 +164,25 @@ export default function AuthModal({ isOpen, onClose, onAuthenticated }) {
           {(mode === "login" || mode === "register") && (
             <label>
               Пароль
-              <input
-                name="password"
-                type="password"
-                autoComplete={mode === "login" ? "current-password" : "new-password"}
-                minLength="10"
-                maxLength="128"
-                required
-              />
-            </label>
-          )}
-
-          {mode === "register" && (
-            <label>
-              Код настройки администратора (если вы администратор)
-              <input name="adminSetupToken" type="password" autoComplete="off" maxLength="256" />
+              <div className="auth-password-field">
+                <input
+                  name="password"
+                  type={passwordVisible ? "text" : "password"}
+                  autoComplete={mode === "login" ? "current-password" : "new-password"}
+                  minLength="10"
+                  maxLength="128"
+                  required
+                />
+                <button
+                  className="auth-password-toggle"
+                  type="button"
+                  aria-label={passwordVisible ? "Скрыть пароль" : "Показать пароль"}
+                  aria-pressed={passwordVisible}
+                  onClick={() => setPasswordVisible((visible) => !visible)}
+                >
+                  <UiIcon name={passwordVisible ? "eye-off" : "eye"} />
+                </button>
+              </div>
             </label>
           )}
 
@@ -199,14 +204,25 @@ export default function AuthModal({ isOpen, onClose, onAuthenticated }) {
           {mode === "reset-password" && (
             <label>
               Новый пароль
-              <input
-                name="password"
-                type="password"
-                autoComplete="new-password"
-                minLength="10"
-                maxLength="128"
-                required
-              />
+              <div className="auth-password-field">
+                <input
+                  name="password"
+                  type={passwordVisible ? "text" : "password"}
+                  autoComplete="new-password"
+                  minLength="10"
+                  maxLength="128"
+                  required
+                />
+                <button
+                  className="auth-password-toggle"
+                  type="button"
+                  aria-label={passwordVisible ? "Скрыть пароль" : "Показать пароль"}
+                  aria-pressed={passwordVisible}
+                  onClick={() => setPasswordVisible((visible) => !visible)}
+                >
+                  <UiIcon name={passwordVisible ? "eye-off" : "eye"} />
+                </button>
+              </div>
             </label>
           )}
 

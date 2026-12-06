@@ -194,13 +194,12 @@ npm ci --omit=dev
 ```bash
 openssl rand -hex 32
 openssl rand -base64 48
-openssl rand -hex 32
 openssl rand -base64 32
 ```
 
 Используйте значения по порядку для `SQLITE_ENCRYPTION_KEY` (64 hex-символа),
-`JWT_SECRET`, `ADMIN_SETUP_TOKEN` и `PAYMENT_ENCRYPTION_KEY` (32 случайных байта
-в Base64). Для каждого значения выполните отдельную генерацию. Ключ SQLite
+`JWT_SECRET` и `PAYMENT_ENCRYPTION_KEY` (32 случайных байта в Base64). Для
+каждого значения выполните отдельную генерацию. Ключ SQLite
 невозможно восстановить: без него данные базы недоступны. `PAYMENT_ENCRYPTION_KEY`
 должен оставаться прежним, чтобы расшифровывать уже сохранённые реквизиты
 платежей.
@@ -219,19 +218,18 @@ PORT=3000
 SQLITE_PATH=/var/lib/sport-symbol/sport-symbol.sqlite
 SQLITE_ENCRYPTION_KEY=64_HEX_CHARACTERS_FROM_openssl_rand_hex_32
 JWT_SECRET=YOUR_RANDOM_SECRET
-ADMIN_EMAIL=admin@example.com
-ADMIN_SETUP_TOKEN=YOUR_DIFFERENT_RANDOM_SECRET
 PAYMENT_ENCRYPTION_KEY=YOUR_RANDOM_BASE64_KEY
 RESEND_API_KEY=
 EMAIL_FROM="Символ Спорта <noreply@example.com>"
 CONTACT_EMAIL=hello@example.com
 ```
 
-Замените email-адреса на реальные. Для регистрации администратора и сброса
-паролей настройте Resend и заполните `RESEND_API_KEY` и подтверждённый
-`EMAIL_FROM`. Если почта не настроена, регистрация с подтверждением, сброс
-пароля и контактные заявки не будут работать. `CORS_ORIGINS` для обычной
-одно-доменной установки не требуется.
+Администратор — аккаунт `simvol-sporta@yandex.ru`; при регистрации ему больше
+не нужен отдельный код настройки, но адрес необходимо подтвердить по почте.
+Для регистрации и сброса паролей настройте Resend и заполните `RESEND_API_KEY`
+и подтверждённый `EMAIL_FROM`. Если почта не настроена, регистрация с
+подтверждением, сброс пароля и контактные заявки не будут работать.
+`CORS_ORIGINS` для обычной одно-доменной установки не требуется.
 
 Защитите файл с секретами:
 
@@ -322,10 +320,11 @@ curl -fsS https://example.com/api/health
 Если ключ шифрования изменён после создания базы, приложение не сможет открыть
 файл. Не удаляйте существующую базу для «исправления» ошибки.
 
-Откройте сайт и зарегистрируйте аккаунт с адресом `ADMIN_EMAIL`. Для первой
-регистрации введите `ADMIN_SETUP_TOKEN`; затем подтвердите email по коду из
-письма. Не используйте тестовые локальные учетные данные в production. В
-админ-панели настройте ЮKassa. URL webhook:
+Откройте сайт и зарегистрируйте аккаунт `simvol-sporta@yandex.ru`, затем
+подтвердите email по коду из письма. Этот аккаунт единственный получает права
+администратора в production; прежние роли администратора для остальных
+аккаунтов будут сняты при запуске сервера. Не используйте тестовые локальные
+учетные данные в production. В админ-панели настройте ЮKassa. URL webhook:
 `https://example.com/api/payments/webhook`; включите события
 `payment.succeeded` и `payment.canceled`.
 

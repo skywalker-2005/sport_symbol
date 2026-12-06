@@ -6,28 +6,22 @@ import BenefitsSection from "./components/BenefitsSection.jsx";
 import CartDrawer from "./components/CartDrawer.jsx";
 import CatalogSection from "./components/CatalogSection.jsx";
 import CheckoutModal from "./components/CheckoutModal.jsx";
+import ProductModal from "./components/ProductModal.jsx";
 import ContactSection from "./components/ContactSection.jsx";
 import HeroSection from "./components/HeroSection.jsx";
 import PromoSection from "./components/PromoSection.jsx";
 import SiteFooter from "./components/SiteFooter.jsx";
 import SiteHeader from "./components/SiteHeader.jsx";
 import StepsSection from "./components/StepsSection.jsx";
-import { products as initialProducts } from "./data/products.js";
 import { apiRequest } from "./utils/api.js";
 import { useCart } from "./hooks/useCart.js";
+import { useFavorites } from "./hooks/useFavorites.js";
 import { formatPrice } from "./utils.js";
-
-function mergeCatalog(products) {
-  const byId = new Map(products.map((product) => [product.id, product]));
-  return [
-    ...initialProducts.map((product) => ({ ...product, ...byId.get(product.id) })),
-    ...products.filter((product) => !initialProducts.some((initial) => initial.id === product.id)),
-  ];
-}
 
 export default function App() {
   const [user, setUser] = useState(null);
-  const [catalogProducts, setCatalogProducts] = useState(initialProducts);
+  const [catalogProducts, setCatalogProducts] = useState([]);
+  const [catalogLoading, setCatalogLoading] = useState(true);
   const cart = useCart(catalogProducts, user);
   const [paymentReturnId, setPaymentReturnId] = useState(
     () => new URLSearchParams(window.location.search).get("payment_id"),
@@ -36,29 +30,33 @@ export default function App() {
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
+  const [selectedProductId, setSelectedProductId] = useState(null);
   const [checkoutStatus, setCheckoutStatus] = useState("");
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [toast, setToast] = useState("");
+  const favorites = useFavorites(user, setToast);
+  const selectedProduct = catalogProducts.find((product) => product.id === selectedProductId) || null;
   const checkoutKeyRef = useRef({ userId: null, key: "" });
 
   useEffect(() => {
-    document.body.classList.toggle("is-locked", cartOpen || checkoutOpen || authOpen || adminOpen);
+    document.body.classList.toggle("is-locked", cartOpen || checkoutOpen || authOpen || adminOpen || Boolean(selectedProductId));
     return () => document.body.classList.remove("is-locked");
-  }, [cartOpen, checkoutOpen, authOpen, adminOpen]);
+  }, [cartOpen, checkoutOpen, authOpen, adminOpen, selectedProductId]);
 
   useEffect(() => {
-    if (!cartOpen && !checkoutOpen && !authOpen && !adminOpen) return undefined;
+    if (!cartOpen && !checkoutOpen && !authOpen && !adminOpen && !selectedProductId) return undefined;
     function handleEscape(event) {
       if (event.key === "Escape") {
         setCartOpen(false);
         setCheckoutOpen(false);
         setAuthOpen(false);
         setAdminOpen(false);
+        setSelectedProductId(null);
       }
     }
     document.addEventListener("keydown", handleEscape);
     return () => document.removeEventListener("keydown", handleEscape);
-  }, [cartOpen, checkoutOpen, authOpen, adminOpen]);
+  }, [cartOpen, checkoutOpen, authOpen, adminOpen, selectedProductId]);
 
   useEffect(() => {
     if (!toast) return undefined;
@@ -72,9 +70,10 @@ export default function App() {
       .catch((error) => setToast(error.message));
     apiRequest("products")
       .then(({ products }) => {
-        setCatalogProducts(mergeCatalog(products));
+        setCatalogProducts(products);
       })
-      .catch((error) => setToast(`Не удалось загрузить актуальный каталог: ${error.message}`));
+      .catch((error) => setToast(`Не удалось загрузить актуальный каталог: ${error.message}`))
+      .finally(() => setCatalogLoading(false));
 
     if (paymentReturnId) {
       window.history.replaceState({}, "", window.location.pathname);
@@ -189,7 +188,7 @@ export default function App() {
       if (error.status === 409 && Number.isSafeInteger(error.data?.total)) {
         try {
           const { products } = await apiRequest("products");
-          setCatalogProducts(mergeCatalog(products));
+          setCatalogProducts(products);
           setCheckoutStatus(`${error.message} Новая сумма: ${formatPrice(error.data.total)}.`);
         } catch (refreshError) {
           setCheckoutStatus(`${error.message} Не удалось обновить каталог: ${refreshError.message}`);
@@ -243,8 +242,18 @@ export default function App() {
         <BenefitsSection />
         <CatalogSection
           products={catalogProducts}
+          isLoading={catalogLoading}
           quantities={cart.quantities}
+          isAuthenticated={Boolean(user)}
+          favoriteProductIds={favorites.productIds}
+          favoritesLoading={favorites.isLoading}
           onAdd={cart.addItem}
+          onToggleFavorite={favorites.toggleFavorite}
+          onOpenProduct={setSelectedProductId}
+          onRequestLogin={() => {
+            setAuthOpen(true);
+            setToast("Войдите, чтобы сохранять товары в избранном");
+          }}
           onNotify={setToast}
         />
         <PromoSection />
@@ -253,6 +262,23 @@ export default function App() {
         <ContactSection />
       </main>
       <SiteFooter />
+      <ProductModal
+        product={selectedProduct}
+        quantities={cart.quantities}
+        isFavorite={selectedProduct ? favorites.productIds.includes(selectedProduct.id) : false}
+        favoritesLoading={favorites.isLoading}
+        isAuthenticated={Boolean(user)}
+        onClose={() => setSelectedProductId(null)}
+        onAdd={(productId, variantName) => {
+          cart.addItem(productId, variantName);
+          setToast("Добавили в корзину");
+        }}
+        onToggleFavorite={favorites.toggleFavorite}
+        onRequestLogin={() => {
+          setAuthOpen(true);
+          setToast("Войдите, чтобы сохранять товары в избранном");
+        }}
+      />
       <CartDrawer
         isOpen={cartOpen}
         items={cart.items}
@@ -280,7 +306,7 @@ export default function App() {
         isOpen={adminOpen}
         onClose={() => setAdminOpen(false)}
         onProductsChange={() => apiRequest("products")
-          .then(({ products }) => setCatalogProducts(mergeCatalog(products)))
+          .then(({ products }) => setCatalogProducts(products))
           .catch((error) => setToast(error.message))}
       />
       <div className={`toast${toast ? " is-visible" : ""}`} role="status" aria-live="polite">
